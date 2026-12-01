@@ -64,6 +64,13 @@ LEAD_TO_DEFEND = 8          # if we lead by this many points, both agents defend
 ENDGAME_MOVES = 60          # own moves left at which the endgame rules kick in
 RETURN_MARGIN = 6           # attacker heads home when own moves left <= distance home + margin
 
+# --- Crossing the middle line (see SmartAgent.update_entry) ---
+ENTRY_SAFE_CAP = 8          # a ghost this far from an entry counts as "far enough"
+ENTRY_SAFETY_WEIGHT = 3     # how much a safe entry is worth compared to a short walk
+ENTRY_DANGER_DIST = 2       # drop the current entry once a ghost is this close to it
+ENTRY_PATIENCE = 6          # own moves without progress to the entry before trying another one
+ENTRY_BLOCK_MOVES = 40      # an entry we gave up on is not chosen again for this many own moves
+
 # --- Approximate Q-learning (only used with learn=true) ---
 LEARNING_RATE = 0.00005     # alpha (small: the hand-made weights are a good start, adjust them slowly)
 DISCOUNT = 0.9              # gamma
@@ -86,6 +93,7 @@ DEFAULT_WEIGHTS = {
         'score': 100.0,             # food returned (score gained) since the decision point
         'eats_food': 20.0,          # food picked up
         'dist_food': -10.0,         # distance to the closest enemy food
+        'dist_entry': -30.0,        # on our side: distance to the chosen crossing point
         'carrying_home': -3.0,      # carried food x distance home: the more we carry, the more we want home
         'must_return': -200.0,      # distance home when time is running out and we carry food
         'eats_capsule': 30.0,
@@ -168,6 +176,10 @@ class TeamKnowledge:
         # Our home boundary: the column on our side next to the middle line
         border_x = self.width // 2 - 1 if self.red else self.width // 2
         self.boundary = [(border_x, y) for y in range(self.height) if not walls[border_x][y]]
+
+        # Entries: enemy-side cells right across the middle line that we can step into
+        step = 1 if self.red else -1
+        self.entries = [(x + step, y) for x, y in self.boundary if not walls[x + step][y]]
 
         # Exact distance home for every cell. This is the "relaxed problem" (no ghosts)
         # used as an admissible A* heuristic for the safe escape path (L4).
@@ -361,10 +373,16 @@ class SmartAgent(CaptureAgent):
         self.start = None
         self.deadline = None
         self.last_step = None     # (observation, action, role, features) for Q-learning
+        self.moves = 0            # own moves made in this game
+        self.entry = None         # enemy-side cell where the attacker wants to cross
+        self.waiting_turns = 0    # own moves without getting closer to the entry
+        self.best_entry_dist = 0  # closest we have been to the current entry
+        self.blocked_entries = {} # entry -> move number until which we do not use it
 
     def register_initial_state(self, game_state):
         CaptureAgent.register_initial_state(self, game_state)
         self.start = game_state.get_agent_position(self.index)
+        self.moves, self.entry, self.waiting_turns, self.blocked_entries = 0, None, 0, {}
         if not self.team.initialized:
             self.team.initialize(self, game_state)
 
@@ -385,8 +403,10 @@ class SmartAgent(CaptureAgent):
         self.team.elapse_time((self.index - 1) % game_state.get_num_agents())
         self.team.observe(self, game_state)
 
-        # 2. Roles
+        # 2. Roles, and where the attacker crosses the middle line
+        self.moves += 1
         self.team.decide_roles(self, game_state)
+        self.update_entry(game_state)
 
         # 3. Learning step for the previous move (only with learn=true)
         if self.team.learning and self.last_step is not None:
@@ -476,6 +496,12 @@ class SmartAgent(CaptureAgent):
         if food_after:
             features['dist_food'] = min(self.get_maze_distance(my_pos, f) for f in food_after) / scale
 
+        # Walk to the chosen crossing point (away from the border guards). self.entry is only
+        # set while we are on our side. The feature also counts after crossing elsewhere,
+        # otherwise stepping over right in front of a guard would look like progress.
+        if self.entry is not None:
+            features['dist_entry'] = self.get_maze_distance(my_pos, self.entry) / scale
+
         # Bring food home: stronger the more we carry, and urgent at the end of the game
         dist_home = self.team.home_dist[my_pos]
         carrying = my_state.num_carrying
@@ -556,6 +582,63 @@ class SmartAgent(CaptureAgent):
             if pos is not None and not state.is_pacman and state.scared_timer <= 2:
                 result.append(nearest_point(pos))
         return result
+
+    def update_entry(self, game_state):
+        """
+        Chooses where the attacker crosses the middle line (only while it is on our side).
+
+        Without this, an attacker facing ghosts that guard the border just waits in front of
+        them forever (every step across looks dangerous). A good entry is
+          - far from the enemy ghosts (seen or estimated by the beliefs),
+          - close to us, and close to enemy food.
+        We keep the chosen entry (no zig-zagging) until a ghost gets close to it. If we wait
+        right in front of it for too long, we give up on it for a while and try another one.
+        """
+        my_state = game_state.get_agent_state(self.index)
+        if my_state.is_pacman or self.role != ATTACKER:
+            self.entry = None
+            return
+        my_pos = game_state.get_agent_position(self.index)
+
+        ghosts = [self.team.guess_position(e, game_state) for e in self.get_opponents(game_state)
+                  if not game_state.get_agent_state(e).is_pacman
+                  and game_state.get_agent_state(e).scared_timer <= 2]
+
+        def ghost_dist(cell):
+            if not ghosts:
+                return ENTRY_SAFE_CAP
+            return min(ENTRY_SAFE_CAP, min(self.get_maze_distance(cell, g) for g in ghosts))
+
+        # No progress towards the entry for too long (we wait in front of it, or the way there
+        # is guarded)? Block it for a while.
+        if self.entry is not None:
+            dist = self.get_maze_distance(my_pos, self.entry)
+            if dist < self.best_entry_dist:
+                self.best_entry_dist, self.waiting_turns = dist, 0
+            else:
+                self.waiting_turns += 1
+            if self.waiting_turns > ENTRY_PATIENCE:
+                self.blocked_entries[self.entry] = self.moves + ENTRY_BLOCK_MOVES
+                self.entry, self.waiting_turns = None, 0
+
+        # Keep the current entry while it is still safe
+        if self.entry is not None and ghost_dist(self.entry) > ENTRY_DANGER_DIST:
+            return
+
+        candidates = [e for e in self.team.entries if self.blocked_entries.get(e, 0) <= self.moves]
+        if not candidates:                      # everything blocked: start over
+            self.blocked_entries = {}
+            candidates = self.team.entries
+        food = self.get_food(game_state).as_list()
+
+        def entry_score(cell):
+            food_dist = min(self.get_maze_distance(cell, f) for f in food) if food else 0
+            return (ENTRY_SAFETY_WEIGHT * ghost_dist(cell)
+                    - self.get_maze_distance(my_pos, cell) - food_dist)
+
+        self.entry = max(candidates, key=entry_score)
+        self.best_entry_dist = self.get_maze_distance(my_pos, self.entry)
+        self.waiting_turns = 0
 
     def closest_threat(self, game_state):
         """

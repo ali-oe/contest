@@ -4,6 +4,7 @@
     "carrying_home": -3.0,
     "died": -1000.0,
     "dist_capsule": -15.0,
+    "dist_entry": -30.0,
     "dist_food": -10.0,
     "eats_capsule": 30.0,
     "eats_food": 20.0,
