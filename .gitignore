@@ -1,0 +1,14 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Match-Aufzeichnungen (capture.py --record / --record-log)
+www/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
