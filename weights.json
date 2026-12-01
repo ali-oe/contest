@@ -1,0 +1,29 @@
+{
+  "attacker": {
+    "bias": 0.0,
+    "carrying_home": -3.0,
+    "died": -1000.0,
+    "dist_capsule": -15.0,
+    "dist_food": -10.0,
+    "eats_capsule": 30.0,
+    "eats_food": 20.0,
+    "escape_dist": -10.0,
+    "ghost_1_step": -500.0,
+    "ghost_2_steps": -100.0,
+    "must_return": -200.0,
+    "reverse": -2.0,
+    "score": 100.0,
+    "stop": -50.0,
+    "trapped": -300.0
+  },
+  "defender": {
+    "bias": 0.0,
+    "invader_dist": -50.0,
+    "num_invaders": -1000.0,
+    "on_defense": 100.0,
+    "patrol_dist": -20.0,
+    "reverse": -2.0,
+    "scared_danger": -500.0,
+    "stop": -100.0
+  }
+}
