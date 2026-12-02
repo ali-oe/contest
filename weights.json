@@ -19,6 +19,7 @@
   },
   "defender": {
     "bias": 0.0,
+    "denial": -30.0,
     "invader_dist": -50.0,
     "num_invaders": -1000.0,
     "on_defense": 100.0,

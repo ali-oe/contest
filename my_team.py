@@ -64,6 +64,21 @@ LEAD_TO_DEFEND = 8          # if we lead by this many points, both agents defend
 ENDGAME_MOVES = 60          # own moves left at which the endgame rules kick in
 RETURN_MARGIN = 6           # attacker heads home when own moves left <= distance home + margin
 
+# --- Defence (see TeamKnowledge.decide_roles / intercept_point) ---
+ATTACKER_HELPS = 1          # 1: the attacker comes back to defend (attacker_should_help)
+CAPSULE_GUARD = 1           # 1: defenders guard capsules an invader goes for
+INTERCEPT = 1               # 1: defenders cut invaders off instead of chasing them
+ROLE_MIN_MOVES = 10         # once the attacker came back to help, it defends at least this many own moves
+HELP_CARRY = 5              # the attacker helps when an invader carries this much of our food
+HELP_DIST = 6               # ... or when it is at home and this close to an invader
+CAPSULE_ALERT_DIST = 10     # guard our capsule when an invader is this close to it ...
+CAPSULE_MARGIN = 4          # ... and we are not at least this many steps closer to it
+INTERCEPT_CAPSULE = 1       # 1: an invader without food is assumed to go for our capsule
+DENIAL = 1                  # 1: defenders minimise what invaders can still reach (denial_value)
+DENIAL_SOFT = 3.0           # a lead of this many steps counts fully
+DENIAL_CAPSULE = 8.0        # a capsule is worth this many food pellets
+DENIAL_EXIT = 1.5           # a free way home is worth this much per carried pellet
+
 # --- Crossing the middle line (see SmartAgent.update_entry) ---
 ENTRY_SAFE_CAP = 8          # a ghost this far from an entry counts as "far enough"
 ENTRY_SAFETY_WEIGHT = 3     # how much a safe entry is worth compared to a short walk
@@ -111,6 +126,7 @@ DEFAULT_WEIGHTS = {
         'on_defense': 100.0,        # we are a ghost on our own side
         'num_invaders': -1000.0,    # enemy Pacmen on our side
         'invader_dist': -50.0,      # distance to the (estimated) closest invader
+        'denial': -30.0,            # food / capsules / ways home the invaders still reach first
         'patrol_dist': -20.0,       # distance to the patrol point when there is no invader
         'scared_danger': -500.0,    # we are scared and an invader is right next to us
         'stop': -100.0,
@@ -125,12 +141,18 @@ DEFAULT_WEIGHTS = {
 
 def create_team(first_index, second_index, is_red,
                 first='SmartAgent', second='SmartAgent', num_training=0,
-                weights_file=None, learn='false'):
+                weights_file=None, learn='false', **constants):
     """
     Returns the two agents of our team. Both are SmartAgents; their roles are decided
     dynamically each turn. The first agent starts as attacker, the second as defender.
     The extra keyword arguments come from --redOpts / --blueOpts (always strings).
+    Any other option overrides a constant of this file, e.g. "help_dist=4,capsule_guard=0"
+    (handy to compare variants in local test games; the contest passes no options).
     """
+    for name, value in constants.items():
+        if name.upper() not in globals():
+            raise ValueError('Unknown option: ' + name)
+        globals()[name.upper()] = type(globals()[name.upper()])(float(value))
     team = TeamKnowledge(
         indices=[first_index, second_index],
         weights_file=weights_file or DEFAULT_WEIGHTS_FILE,
@@ -157,6 +179,7 @@ class TeamKnowledge:
         self.learning = learning
         self.weights = load_weights(weights_file)
         self.roles = {indices[0]: ATTACKER, indices[1]: DEFENDER}
+        self.help_until = float('inf')      # the attacker keeps helping while timeleft > this
         self.initialized = False
 
     def initialize(self, agent, game_state):
@@ -172,6 +195,7 @@ class TeamKnowledge:
         # Free cells and their neighbours (the movement model of the belief update)
         self.legal_positions = [p for p in walls.as_list(False)]
         self.neighbors = {p: Actions.get_legal_neighbors(p, walls) for p in self.legal_positions}
+        self.our_cells = [p for p in self.legal_positions if self.is_our_side(p)]
 
         # Our home boundary: the column on our side next to the middle line
         border_x = self.width // 2 - 1 if self.red else self.width // 2
@@ -185,6 +209,8 @@ class TeamKnowledge:
         # used as an admissible A* heuristic for the safe escape path (L4).
         self.home_dist = {p: min(self.distancer.get_distance(p, b) for b in self.boundary)
                           for p in self.legal_positions}
+
+        self.help_until = float('inf')
 
         # Beliefs: every enemy starts at its known start position
         self.beliefs = {}
@@ -281,42 +307,64 @@ class TeamKnowledge:
 
     def decide_roles(self, agent, game_state):
         """
-        Dynamic role assignment (re-evaluated every turn):
+        Role assignment, re-evaluated every turn. The default defender always stays a
+        defender; the question is only what the default attacker does:
           1. Clearly ahead (or ahead in the endgame)  -> both defend the lead.
-          2. There are invaders                       -> the agent closest to an invader defends
-                                                         (agents carrying food keep attacking).
+          2. The defence needs help (see attacker_should_help), or it needed help during
+             the last ROLE_MIN_MOVES moves and invaders are still around -> both defend.
+             The waiting time stops the attacker from flickering between the two roles.
           3. Behind in the endgame                    -> both attack.
-          4. Otherwise                                -> default: first attacks, second defends.
+          4. Otherwise                                -> first attacks, second defends.
         """
         attacker, defender = self.indices
         score = agent.get_score(game_state)
-        own_moves_left = game_state.data.timeleft // 4
+        now = game_state.data.timeleft
+        own_moves_left = now // 4
         invaders = [e for e in self.enemies if game_state.get_agent_state(e).is_pacman]
 
         if score >= LEAD_TO_DEFEND or (score > 0 and own_moves_left < ENDGAME_MOVES):
             self.roles = {attacker: DEFENDER, defender: DEFENDER}
-        elif invaders:
-            targets = [self.guess_position(e, game_state) for e in invaders]
-
-            def defend_cost(index):
-                pos = game_state.get_agent_position(index)
-                dist = min(self.distancer.get_distance(pos, t) for t in targets)
-                carrying = game_state.get_agent_state(index).num_carrying
-                bonus = -2 if index == defender else 0  # prefer the usual defender, avoids flickering
-                return dist + bonus + (1000 if carrying > 0 else 0)
-
-            chosen = min(self.indices, key=defend_cost)
-            self.roles = {i: (DEFENDER if i == chosen else ATTACKER) for i in self.indices}
+        elif invaders and ATTACKER_HELPS and self.attacker_should_help(game_state, invaders):
+            self.help_until = now - 4 * ROLE_MIN_MOVES      # timeleft counts down
+            self.roles = {attacker: DEFENDER, defender: DEFENDER}
+        elif invaders and now > self.help_until:
+            self.roles = {attacker: DEFENDER, defender: DEFENDER}
         elif score < 0 and own_moves_left < ENDGAME_MOVES:
             self.roles = {attacker: ATTACKER, defender: ATTACKER}
         else:
             self.roles = {attacker: ATTACKER, defender: DEFENDER}
 
+    def attacker_should_help(self, game_state, invaders):
+        """
+        True if the attacker should come back and defend too. Never while it carries food
+        on the enemy side (that food would be lost). Otherwise when
+          - two enemies invade at the same time,
+          - an invader carries a lot of our food, or
+          - the attacker is at home anyway and close to an invader.
+        Not while we are scared: then neither of us can eat an invader, so attacking is
+        the better use of the attacker.
+        """
+        attacker, defender = self.indices
+        att_state = game_state.get_agent_state(attacker)
+        if att_state.is_pacman and att_state.num_carrying > 0:
+            return False
+        if game_state.get_agent_state(defender).scared_timer > 0:
+            return False
+        if len(invaders) >= 2:
+            return True
+        if any(game_state.get_agent_state(e).num_carrying >= HELP_CARRY for e in invaders):
+            return True
+        att_pos = game_state.get_agent_position(attacker)
+        closest = min(self.distancer.get_distance(att_pos, self.guess_position(e, game_state)) for e in invaders)
+        return not att_state.is_pacman and closest <= HELP_DIST
+
     def defender_target(self, agent, game_state):
         """
         Where should this defender go?
-          - Invaders: the (estimated) position of an invader. With two defenders,
-            each one takes a different invader.
+          - Invaders: first, guard a capsule an invader is going for (capsule_to_guard).
+            Otherwise the defenders are ranked (by index) and defender k looks after the
+            k-th closest invader. With one invader and two defenders, the first one cuts
+            the invader off (intercept_point) and the second one chases it: a pincer.
           - No invaders: the boundary cell closest to where the nearest enemy probably is.
         Returns (target_cell, is_invader).
         """
@@ -328,7 +376,16 @@ class TeamKnowledge:
         if invaders:
             invaders.sort(key=lambda e: self.distancer.get_distance(my_pos, self.guess_position(e, game_state)))
             enemy = invaders[rank % len(invaders)]
-            return self.guess_position(enemy, game_state), True
+            invader_pos = self.guess_position(enemy, game_state)
+            capsule = self.capsule_to_guard(agent, game_state, invaders, defenders) if CAPSULE_GUARD else None
+            if capsule is not None:
+                return capsule, True
+            if (rank > 0 and len(invaders) == 1) or not INTERCEPT:
+                return invader_pos, True                     # chase directly
+            food = agent.get_food_you_are_defending(game_state).as_list()
+            capsules = agent.get_capsules_you_are_defending(game_state)
+            carrying = game_state.get_agent_state(enemy).num_carrying
+            return self.intercept_point(my_pos, invader_pos, carrying, food, capsules), True
 
         # Patrol: guard the boundary cell the closest enemy would most likely cross
         guesses = sorted((self.guess_position(e, game_state) for e in self.enemies),
@@ -336,6 +393,60 @@ class TeamKnowledge:
         guess = guesses[rank % len(guesses)]
         target = min(self.boundary, key=lambda b: self.distancer.get_distance(b, guess))
         return target, False
+
+    def capsule_to_guard(self, agent, game_state, invaders, defenders):
+        """
+        The capsule `agent` should stand on, or None. If an invader eats one of our capsules,
+        we cannot eat it for 40 moves, so guarding them comes first. A capsule needs a guard
+        when an invader is close to it and we are not clearly closer. Of all defenders, the
+        one closest to the capsule guards it (we go there even if we might be too late).
+        """
+        dist = self.distancer.get_distance
+        my_pos = game_state.get_agent_position(agent.index)
+        invader_positions = [self.guess_position(e, game_state) for e in invaders]
+        capsules = agent.get_capsules_you_are_defending(game_state)
+        for capsule in sorted(capsules, key=lambda c: min(dist(p, c) for p in invader_positions)):
+            invader_dist = min(dist(p, capsule) for p in invader_positions)
+            guard = min(defenders, key=lambda i: dist(game_state.get_agent_position(i), capsule))
+            if (invader_dist <= CAPSULE_ALERT_DIST and guard == agent.index
+                    and dist(my_pos, capsule) >= invader_dist - CAPSULE_MARGIN):
+                return capsule
+        return None
+
+    def intercept_point(self, my_pos, invader_pos, carrying, food, capsules=()):
+        """
+        Where a defender should go to stop the invader at invader_pos
+        (guarding our capsules is handled before, in capsule_to_guard):
+          1. Already close -> go for the invader itself.
+          2. Cut-off: guess where the invader wants to go. With food in its pockets it wants
+             to go home (closest exit). Otherwise it most likely wants our closest capsule
+             (it is the most valuable target for an invader: it makes us harmless),
+             and when there is none, our closest food. Go to the cell on its
+             shortest way there that we reach strictly before it, as close to the invader as
+             possible. Standing in its way is better than running after it: a Pacman that
+             stays next to its exit can never be caught, but it can be kept from eating.
+          3. We cannot get in front of it -> go straight for the invader.
+        """
+        dist = self.distancer.get_distance
+        if dist(my_pos, invader_pos) <= 2:
+            return invader_pos
+
+        if carrying > 0 or not food:
+            # The way home ends on one of the enemy-side cells next to the middle line
+            goal = min(self.entries, key=lambda e: dist(invader_pos, e))
+        elif capsules and INTERCEPT_CAPSULE:
+            goal = min(capsules, key=lambda c: dist(invader_pos, c))
+        else:
+            goal = min(food, key=lambda f: dist(invader_pos, f))
+        way = dist(invader_pos, goal)
+        best, best_dist = None, None
+        for cell in self.our_cells:
+            from_invader = dist(invader_pos, cell)
+            on_the_way = from_invader + dist(cell, goal) == way
+            if on_the_way and dist(my_pos, cell) < from_invader:
+                if best is None or from_invader < best_dist:
+                    best, best_dist = cell, from_invader
+        return best if best is not None else invader_pos
 
 
 def load_weights(path):
@@ -547,27 +658,76 @@ class SmartAgent(CaptureAgent):
         invaders = [e for e in self.get_opponents(later_state) if later_state.get_agent_state(e).is_pacman]
         features['num_invaders'] = len(invaders)
 
-        # Target: invader position (seen or estimated) or the patrol point.
-        # The target is computed for the CURRENT state, so that all actions are compared fairly.
+        # Target: cut-off point / capsule / invader (see TeamKnowledge.intercept_point) or the
+        # patrol point. It is computed for the CURRENT state, so that all actions are compared
+        # with the same target. Only a visible invader right next to us is attacked directly.
         target, is_invader = self.team.defender_target(self, game_state)
+        dist = self.get_maze_distance(my_pos, target)
         visible_invaders = [nearest_point(later_state.get_agent_position(e)) for e in invaders
                             if later_state.get_agent_position(e) is not None]
-        if visible_invaders:
-            dist = min(self.get_maze_distance(my_pos, p) for p in visible_invaders)
-        else:
-            dist = self.get_maze_distance(my_pos, target)
+        invader_dist = min([self.get_maze_distance(my_pos, p) for p in visible_invaders] or [None])
+        if invader_dist is not None and invader_dist <= 2:
+            dist = invader_dist
 
         if is_invader or visible_invaders:
-            if my_state.scared_timer > 0:
+            if my_state.scared_timer > 0 and invader_dist is not None:
                 # A scared ghost would be eaten: keep a distance of 2 and shadow the invader
-                features['invader_dist'] = abs(dist - 2) / scale
-                if dist <= 1:
+                features['invader_dist'] = abs(invader_dist - 2) / scale
+                if invader_dist <= 1:
                     features['scared_danger'] = 1.0
             else:
                 features['invader_dist'] = dist / scale
+                if DENIAL:
+                    features['denial'] = self.denial_value(later_state, my_pos, invaders)
         else:
             features['patrol_dist'] = dist / scale
         return features
+
+    def denial_value(self, state, my_pos, invaders):
+        """
+        Territory defence: how much the invaders can still get, if we are at my_pos.
+
+        Running straight at a careful Pacman only pushes it ahead of us; it keeps its
+        distance and eats elsewhere. What a defender CAN do is own cells: a cell that a
+        defender reaches before the invader is protected (the defender can go and stand
+        there). So we count what the invaders reach strictly first:
+          - each food pellet of ours                    (worth 1)
+          - each capsule of ours                        (worth DENIAL_CAPSULE)
+          - a way home through our border, if it carries food (worth DENIAL_EXIT x food)
+        "First" is soft: a lead of 1 step counts a little, DENIAL_SOFT or more steps fully.
+        Our teammate counts as a defender too, so two defenders close in from two sides.
+        Lower is better for us.
+        """
+        dist = self.get_maze_distance
+        defenders = [my_pos]
+        for mate in self.get_team(state):
+            mate_state = state.get_agent_state(mate)
+            if (mate != self.index and self.team.roles.get(mate) == DEFENDER
+                    and not mate_state.is_pacman and mate_state.scared_timer == 0):
+                defenders.append(nearest_point(mate_state.get_position()))
+        invader_info = [(self.team.guess_position(e, state), state.get_agent_state(e).num_carrying)
+                        for e in invaders]
+
+        def lead(cell):
+            """How much earlier the closest invader gets to `cell` than our closest defender (0..1)."""
+            ours = min(dist(d, cell) for d in defenders)
+            best = 0.0
+            for pos, _ in invader_info:
+                ahead = ours - dist(pos, cell) + 1        # being first by only one step is not safe
+                if ahead > 0:
+                    best = max(best, min(ahead, DENIAL_SOFT) / DENIAL_SOFT)
+            return best
+
+        value = sum(lead(f) for f in self.get_food_you_are_defending(state).as_list())
+        value += DENIAL_CAPSULE * sum(lead(c) for c in self.get_capsules_you_are_defending(state))
+        for pos, carrying in invader_info:
+            if carrying > 0:
+                # It needs just one border cell it reaches first to bring its food home
+                ours = {b: min(dist(d, b) for d in defenders) for b in self.team.boundary}
+                best_exit = max(min(max(ours[b] - dist(pos, b) + 1, 0), DENIAL_SOFT) / DENIAL_SOFT
+                                for b in self.team.boundary)
+                value += DENIAL_EXIT * carrying * best_exit
+        return value
 
     # ----------------------------------------------------------------------
     # Helpers about enemies
