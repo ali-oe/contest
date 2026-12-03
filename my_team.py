@@ -21,6 +21,15 @@ How an agent picks a move (and which lecture each idea comes from):
   Q(s, a) = w . phi(s, a) is a linear combination of features (L9: linear function
   approximation). Some features use A* to find a path home that avoids ghosts (L4).
 
+The main strategic ideas:
+  * Safe attack:   a state is only dangerous if no way home (or to a capsule) reaches every
+                   cell before every ghost (safe_path_length). A ghost behind us is harmless,
+                   so the attacker eats with a ghost on its heels and crosses past border guards.
+  * Territory defence: defenders minimise what invaders can still reach first - our food,
+                   our capsules and their way home (denial_value) - instead of chasing them.
+  * Roles:         both attack in the opening and when behind at the end; the attacker comes
+                   back to help against strong invasions; two attackers split the food.
+
   The weights w are NOT hard-coded in the decision logic. They are read from weights.json
   next to this file, so they can be improved later without touching this code:
     * learn=true    -> approximate Q-learning updates w online and saves them (L8/L9)
@@ -51,7 +60,10 @@ ATTACKER = 'attacker'
 DEFENDER = 'defender'
 
 # --- Timing (the contest allows 1 s per move, 15 s for register_initial_state) ---
-MOVE_TIME_BUDGET = 0.6      # seconds we allow ourselves per move (limit 1 s), leaves margin for slow machines
+MOVE_TIME_BUDGET = 0.5      # seconds we allow ourselves per move (limit 1 s), leaves margin for slow machines
+SLOW_MOVE_TIME = 0.8        # a move that took this long means the machine is overloaded ...
+SLOW_BUDGET_FACTOR = 0.6    # ... then the budget shrinks by this factor (3 moves over 1 s lose the game)
+MIN_TIME_BUDGET = 0.15
 MAX_SEARCH_DEPTH = 4        # max alpha-beta rounds (one round = our move + enemy move)
 
 # --- Game knowledge (copied from capture.py) ---
@@ -59,10 +71,16 @@ SIGHT_RANGE = 5             # enemies within this Manhattan distance are visible
 SCARED_TIME = 40
 
 # --- Strategy knobs ---
-DANGER_RADIUS = 5           # maze distance at which an enemy counts as "close" (triggers search)
-LEAD_TO_DEFEND = 8          # if we lead by this many points, both agents defend
+DANGER_RADIUS = 4           # maze distance at which an enemy counts as "close" (triggers search)
+                            # (4 rather than 5: searching too early made the attacker over-cautious)
+LEAD_TO_DEFEND = 100        # if we lead by this many points, both agents defend (100 = practically never:
+                            # attacking on keeps the opponent busy and protects a lead better)
 ENDGAME_MOVES = 60          # own moves left at which the endgame rules kick in
 RETURN_MARGIN = 6           # attacker heads home when own moves left <= distance home + margin
+
+# --- Attack (see SmartAgent.attacker_features) ---
+SPLIT_FOOD = 1              # 1: with two attackers, each one heads for the food closer to itself than to its mate
+OPENING_MOVES = 40          # both agents attack during the first this many own moves (no invader yet; 0: off)
 
 # --- Defence (see TeamKnowledge.decide_roles / intercept_point) ---
 ATTACKER_HELPS = 1          # 1: the attacker comes back to defend (attacker_should_help)
@@ -107,14 +125,11 @@ DEFAULT_WEIGHTS = {
         'bias': 0.0,
         'score': 100.0,             # food returned (score gained) since the decision point
         'eats_food': 20.0,          # food picked up
-        'dist_food': -10.0,         # distance to the closest enemy food
+        'dist_food': -30.0,         # distance to the closest enemy food
         'dist_entry': -30.0,        # on our side: distance to the chosen crossing point
         'carrying_home': -3.0,      # carried food x distance home: the more we carry, the more we want home
         'must_return': -200.0,      # distance home when time is running out and we carry food
         'eats_capsule': 30.0,
-        'dist_capsule': -15.0,      # distance to the closest capsule (only when a ghost is close)
-        'ghost_1_step': -500.0,     # dangerous ghosts within 1 step
-        'ghost_2_steps': -100.0,    # dangerous ghosts within 2 steps
         'escape_dist': -10.0,       # A* length of a safe path home (only when a ghost is close)
         'trapped': -300.0,          # no safe path home or to a capsule exists
         'died': -1000.0,
@@ -181,6 +196,7 @@ class TeamKnowledge:
         self.roles = {indices[0]: ATTACKER, indices[1]: DEFENDER}
         self.help_until = float('inf')      # the attacker keeps helping while timeleft > this
         self.initialized = False
+        self.time_budget = MOVE_TIME_BUDGET   # shrinks if the machine turns out to be slow
 
     def initialize(self, agent, game_state):
         """Precomputes map data once per game (called by the first agent that registers)."""
@@ -314,13 +330,16 @@ class TeamKnowledge:
              the last ROLE_MIN_MOVES moves and invaders are still around -> both defend.
              The waiting time stops the attacker from flickering between the two roles.
           3. Behind in the endgame                    -> both attack.
-          4. Otherwise                                -> first attacks, second defends.
+          4. Opening (first OPENING_MOVES own moves)  -> both attack: our food is still all
+             there and the enemy needs time to reach it anyway. The first invader ends this.
+          5. Otherwise                                -> first attacks, second defends.
         """
         attacker, defender = self.indices
         score = agent.get_score(game_state)
         now = game_state.data.timeleft
         own_moves_left = now // 4
         invaders = [e for e in self.enemies if game_state.get_agent_state(e).is_pacman]
+        opening = OPENING_MOVES and not invaders and agent.moves <= OPENING_MOVES
 
         if score >= LEAD_TO_DEFEND or (score > 0 and own_moves_left < ENDGAME_MOVES):
             self.roles = {attacker: DEFENDER, defender: DEFENDER}
@@ -329,7 +348,7 @@ class TeamKnowledge:
             self.roles = {attacker: DEFENDER, defender: DEFENDER}
         elif invaders and now > self.help_until:
             self.roles = {attacker: DEFENDER, defender: DEFENDER}
-        elif score < 0 and own_moves_left < ENDGAME_MOVES:
+        elif (score < 0 and own_moves_left < ENDGAME_MOVES) or opening:
             self.roles = {attacker: ATTACKER, defender: ATTACKER}
         else:
             self.roles = {attacker: ATTACKER, defender: DEFENDER}
@@ -507,7 +526,13 @@ class SmartAgent(CaptureAgent):
 
     def choose_action(self, game_state):
         start_time = time.time()
-        self.deadline = start_time + MOVE_TIME_BUDGET
+        self.deadline = start_time + self.team.time_budget
+        action = self.decide_action(game_state)
+        if time.time() - start_time > SLOW_MOVE_TIME:
+            self.team.time_budget = max(MIN_TIME_BUDGET, self.team.time_budget * SLOW_BUDGET_FACTOR)
+        return action
+
+    def decide_action(self, game_state):
 
         # 1. Update the beliefs. Since our last observation exactly one enemy has moved:
         #    the agent that plays right before us.
@@ -604,8 +629,16 @@ class SmartAgent(CaptureAgent):
         food_before = self.get_food(game_state).as_list()
         food_after = self.get_food(later_state).as_list()
         features['eats_food'] = len(food_before) - len(food_after)
+        ghosts = self.dangerous_ghosts(later_state)
         if food_after:
-            features['dist_food'] = min(self.get_maze_distance(my_pos, f) for f in food_after) / scale
+            targets = food_after
+            if SPLIT_FOOD:
+                mate = self.attacking_mate(later_state)
+                if mate is not None:
+                    mine = [f for f in targets
+                            if self.get_maze_distance(my_pos, f) <= self.get_maze_distance(mate, f)]
+                    targets = mine or targets
+            features['dist_food'] = min(self.get_maze_distance(my_pos, f) for f in targets) / scale
 
         # Walk to the chosen crossing point (away from the border guards). self.entry is only
         # set while we are on our side. The feature also counts after crossing elsewhere,
@@ -626,17 +659,14 @@ class SmartAgent(CaptureAgent):
         capsules_after = self.get_capsules(later_state)
         features['eats_capsule'] = len(capsules_before) - len(capsules_after)
 
-        # Danger from enemy ghosts
-        ghosts = self.dangerous_ghosts(later_state)
+        # Danger from enemy ghosts. A ghost next to us is only bad if it can cut off our way
+        # home or to a capsule ('trapped'); being eaten is seen by the search itself ('died').
+        # (A fixed penalty for every close ghost made the attacker flee from ghosts that could
+        # never catch it, so it never crossed past border guards.)
         ghost_dists = [self.get_maze_distance(my_pos, g) for g in ghosts]
         if my_state.is_pacman:
-            features['ghost_1_step'] = sum(1 for d in ghost_dists if d <= 1)
-            features['ghost_2_steps'] = sum(1 for d in ghost_dists if d <= 2)
             threatened = any(d <= DANGER_RADIUS for d in ghost_dists)
             if threatened:
-                if capsules_after:
-                    features['dist_capsule'] = min(self.get_maze_distance(my_pos, c)
-                                                   for c in capsules_after) / scale
                 escape = self.safe_path_length(my_pos, ghosts, capsules_after)
                 if escape is None:
                     features['trapped'] = 1.0
@@ -755,10 +785,10 @@ class SmartAgent(CaptureAgent):
         right in front of it for too long, we give up on it for a while and try another one.
         """
         my_state = game_state.get_agent_state(self.index)
+        my_pos = game_state.get_agent_position(self.index)
         if my_state.is_pacman or self.role != ATTACKER:
             self.entry = None
             return
-        my_pos = game_state.get_agent_position(self.index)
 
         ghosts = [self.team.guess_position(e, game_state) for e in self.get_opponents(game_state)
                   if not game_state.get_agent_state(e).is_pacman
@@ -800,10 +830,17 @@ class SmartAgent(CaptureAgent):
         self.best_entry_dist = self.get_maze_distance(my_pos, self.entry)
         self.waiting_turns = 0
 
+    def attacking_mate(self, state):
+        """Position of our teammate if it is attacking too (both attack), else None."""
+        for mate in self.get_team(state):
+            if mate != self.index and self.team.roles.get(mate) == ATTACKER:
+                return nearest_point(state.get_agent_state(mate).get_position())
+        return None
+
     def closest_threat(self, game_state):
         """
         The visible enemy we should search against with alpha-beta, or None:
-          - as Pacman: the closest dangerous ghost within DANGER_RADIUS
+          - as Pacman (or attacker about to cross): the closest dangerous ghost within DANGER_RADIUS
           - as a non-scared ghost: the closest visible invader within DANGER_RADIUS
         """
         my_state = game_state.get_agent_state(self.index)
@@ -817,7 +854,9 @@ class SmartAgent(CaptureAgent):
             dist = self.get_maze_distance(my_pos, nearest_point(pos))
             if dist > DANGER_RADIUS:
                 continue
-            ghost_hunts_me = my_state.is_pacman and not state.is_pacman and state.scared_timer <= 2
+            # (the attacker searches already before crossing: it sees if stepping over gets it eaten)
+            could_be_eaten = my_state.is_pacman or self.role == ATTACKER
+            ghost_hunts_me = could_be_eaten and not state.is_pacman and state.scared_timer <= 2
             i_hunt_invader = (not my_state.is_pacman) and state.is_pacman and my_state.scared_timer == 0
             if ghost_hunts_me or i_hunt_invader:
                 candidates.append((dist, enemy))
@@ -829,17 +868,21 @@ class SmartAgent(CaptureAgent):
 
     def safe_path_length(self, start, ghosts, capsules):
         """
-        A* from `start` to the closest safe cell (our side or a capsule), never entering a
-        cell that a dangerous ghost can reach in one step. Returns the path length or None.
+        A* from `start` to the closest safe cell (our side or a capsule). Returns the path
+        length or None if there is no safe path.
+
+        The path may only use cells we reach strictly before every ghost. A ghost that
+        follows us is harmless as long as we keep our lead, so this allows eating with a
+        ghost on our heels and only forbids ways the ghost can cut off.
 
         Heuristic h(n) = distance home ignoring ghosts (a relaxed problem, so it never
         overestimates -> admissible), or the distance to a capsule if that is smaller.
         """
-        danger = set()
-        for g in ghosts:
-            danger.add(g)
-            danger.update(self.team.neighbors.get(g, []))
         goals = set(self.team.boundary) | set(capsules)
+
+        def blocked(cell, steps):
+            """A ghost can be on `cell` by the time we get there."""
+            return any(self.get_maze_distance(g, cell) <= steps for g in ghosts)
 
         def heuristic(pos):
             h = self.team.home_dist[pos]
@@ -857,9 +900,9 @@ class SmartAgent(CaptureAgent):
             if cost > best_cost.get(pos, float('inf')):
                 continue  # outdated queue entry
             for nxt in self.team.neighbors[pos]:
-                if nxt in danger:
-                    continue
                 new_cost = cost + 1
+                if blocked(nxt, new_cost):
+                    continue
                 if new_cost < best_cost.get(nxt, float('inf')):
                     best_cost[nxt] = new_cost
                     frontier.push((nxt, new_cost), new_cost + heuristic(nxt))
